@@ -48,5 +48,10 @@
     "thr": 0.268
    }
   }
- }
+ },
+ "gz": [
+  "ort-wasm-simd-threaded.wasm",
+  "ort-wasm-simd-threaded.jspi.wasm",
+  "ort-wasm-simd-threaded.asyncify.wasm"
+ ]
 }

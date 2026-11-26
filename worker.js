@@ -10,12 +10,16 @@ function loadScript(url) {
     s.onerror = () => rej(new Error('could not load ' + url)); document.head.appendChild(s); });
 }
 
+const gunzip = async buf => new Uint8Array(await new Response(new Blob([buf]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer());
+
 async function bytes(name) {
   const parts = meta.files && meta.files[name];
   if (!parts) {
-    const r = await fetch(name);
+    const gz = (meta.gz || []).includes(name);          // stored as name.gz (hosts with a per-file size limit)
+    const r = await fetch(gz ? name + '.gz' : name);
     if (!r.ok) throw new Error(`${name}: HTTP ${r.status}`);
-    return new Uint8Array(await r.arrayBuffer());
+    const buf = new Uint8Array(await r.arrayBuffer());
+    return gz && buf[0] === 0x1f && buf[1] === 0x8b ? gunzip(buf) : buf;   // a host may already have unzipped it
   }
   const b64 = (await Promise.all(parts.map(p => fetch(p).then(r => { if (!r.ok) throw new Error(`${p}: HTTP ${r.status}`); return r.text(); })))).join('');
   const bin = atob(b64), gz = new Uint8Array(bin.length);

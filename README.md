@@ -3,10 +3,12 @@
 Counts pizza rolls on a plate from a photo. Everything runs in the browser: a plate finder places the ring,
 a counter finds every roll. It uses the GPU (WebGPU) when the browser offers it, otherwise the CPU.
 
-## Publish on GitHub Pages
-1. Create a new repository on GitHub and upload every file in this folder (including the hidden `.nojekyll`).
-2. Settings > Pages > Build and deployment: Source "Deploy from a branch", branch `main`, folder `/ (root)`. Save.
-3. After a minute the site is live at `https://<your-username>.github.io/<repository-name>/`.
+## Publish
+Upload every file in this folder (including the hidden ones: `.nojekyll`, `.assetsignore`) to a GitHub repository, then:
 
-Open it over https (GitHub Pages does this) - the page will not work from a file opened directly on your computer.
+- **Cloudflare (Workers / Pages):** connect the repository; the deploy command `npx wrangler deploy` uses `wrangler.jsonc`.
+  `_headers` turns on cross-origin isolation, so the CPU path runs multi-threaded.
+- **GitHub Pages:** Settings > Pages > Deploy from a branch, `main`, `/ (root)`. (No multi-threading there: Pages can't send headers.)
+
+Every file is under 25 MiB (the runtimes are stored gzipped and unpacked in the browser).
 Add `?engine=cpu` or `?engine=gpu` to the address to compare the two.
