@@ -1,0 +1,52 @@
+{
+ "plate_frac": 0.41667,
+ "plate": {
+  "size": 384,
+  "views": {
+   "gpu": 2,
+   "cpu": 1
+  },
+  "qwarn": 0.0416,
+  "weights": "int8"
+ },
+ "counter": {
+  "size": 384,
+  "weights": "int8",
+  "policies": {
+   "gpu": {
+    "views": [
+     [
+      0,
+      false
+     ],
+     [
+      1,
+      false
+     ],
+     [
+      2,
+      false
+     ],
+     [
+      3,
+      false
+     ]
+    ],
+    "thr": 0.257
+   },
+   "cpu": {
+    "views": [
+     [
+      0,
+      false
+     ],
+     [
+      1,
+      false
+     ]
+    ],
+    "thr": 0.268
+   }
+  }
+ }
+}
