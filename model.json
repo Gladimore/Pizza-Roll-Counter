@@ -6,7 +6,7 @@
    "gpu": 2,
    "cpu": 1
   },
-  "qwarn": 0.036,
+  "qwarn": 0.0432,
   "refine": [
    0.22,
    0.26,
@@ -18,7 +18,7 @@
  },
  "counter": {
   "size": 384,
-  "weights": "int8",
+  "weights": "fp32",
   "policies": {
    "gpu": {
     "views": [
@@ -39,7 +39,7 @@
       false
      ]
     ],
-    "thr": 0.301
+    "thr": 0.275
    },
    "cpu": {
     "views": [
@@ -52,7 +52,7 @@
       false
      ]
     ],
-    "thr": 0.303
+    "thr": 0.275
    }
   }
  },
