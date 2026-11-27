@@ -2,7 +2,7 @@
    GPU (WebGPU) when the browser offers it, otherwise CPU (WebAssembly, multi-threaded when the page is
    cross-origin isolated). Files listed under meta.files are gzip+base64 parts (for hosts that only serve text). */
 'use strict';
-let meta, plate, counter, backend, policy, S, P, OUT, models, make, verifiedPlate = false, verifiedCount = false;   // `ort` is the runtime's global
+let meta, plate, plateMany, counter, backend, policy, S, P, OUT, models, make, verifiedPlate = false, verifiedCount = false;   // `ort` is the runtime's global
 const IN_WORKER = typeof importScripts === 'function';  // this file also runs on the page itself as a last resort
 function loadScript(url) {
   if (IN_WORKER) { importScripts(url); return Promise.resolve(); }
@@ -22,8 +22,9 @@ async function bytes(name) {
     return gz && buf[0] === 0x1f && buf[1] === 0x8b ? gunzip(buf) : buf;   // a host may already have unzipped it
   }
   const b64 = (await Promise.all(parts.map(p => fetch(p).then(r => { if (!r.ok) throw new Error(`${p}: HTTP ${r.status}`); return r.text(); })))).join('');
-  const bin = atob(b64), gz = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) gz[i] = bin.charCodeAt(i);
+  let gz;
+  if (Uint8Array.fromBase64) gz = Uint8Array.fromBase64(b64);
+  else { const bin = atob(b64); gz = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) gz[i] = bin.charCodeAt(i); }
   const stream = new Blob([gz]).stream().pipeThrough(new DecompressionStream('gzip'));
   return new Uint8Array(await new Response(stream).arrayBuffer());
 }
@@ -31,6 +32,7 @@ async function bytes(name) {
 async function init(forceCpu) {
   const t0 = performance.now();
   meta = await (await fetch('model.json')).json();
+  const models_ = Promise.all([bytes('plate_finder.onnx'), bytes('pizza_counter.onnx')]);   // download while the runtime loads
   let gpu = null;
   try { gpu = forceCpu !== true && forceCpu !== 'cpu' && self.navigator.gpu && await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' }); } catch (e) { gpu = null; }
   const info = gpu && gpu.info;
@@ -38,12 +40,13 @@ async function init(forceCpu) {
   const jspi = typeof WebAssembly.Suspending === 'function';
   const rt = gpu ? (jspi ? ['ort.jspi.min.js', 'ort-wasm-simd-threaded.jspi'] : ['ort.webgpu.min.js', 'ort-wasm-simd-threaded.asyncify'])
                  : ['ort.wasm.min.js', 'ort-wasm-simd-threaded'];
+  const wasm_ = bytes(rt[1] + '.wasm');
   if (typeof ort === 'undefined') await loadScript(rt[0]);
   const threads = self.crossOriginIsolated ? Math.min(4, navigator.hardwareConcurrency || 1) : 1;   // threads need isolation
   ort.env.wasm.numThreads = threads;
   ort.env.wasm.wasmPaths = { mjs: new URL(rt[1] + '.mjs', self.location.href).href };
-  const [bin, pm, cm] = await Promise.all([bytes(rt[1] + '.wasm'), bytes('plate_finder.onnx'), bytes('pizza_counter.onnx')]);
-  ort.env.wasm.wasmBinary = bin;
+  ort.env.wasm.wasmBinary = await wasm_;
+  const [pm, cm] = await models_;
   S = meta.counter.size; P = meta.plate.size; OUT = S / 4;
   make = async (model, ep, n) => ort.InferenceSession.create(model, {
     executionProviders: [ep], graphOptimizationLevel: 'all', freeDimensionOverrides: { n } });
@@ -51,19 +54,21 @@ async function init(forceCpu) {
   backend = 'cpu';
   if (gpu) {
     try {
-      plate = await make(pm, 'webgpu', meta.plate.views.gpu);
+      plate = await make(pm, 'webgpu', meta.plate.views.gpu);              // one at a time: WebGPU session setup is not safe to overlap
       counter = await make(cm, 'webgpu', meta.counter.policies.gpu.views.length);
       backend = 'gpu';
     } catch (e) { plate = counter = null; }
   }
+  if (backend === 'gpu') { try { await makeMany(); } catch (e) { plate = counter = null; backend = 'cpu'; } }
   if (backend === 'cpu') await useCpu();
   policy = { plateViews: meta.plate.views[backend], ...meta.counter.policies[backend] };
-  const tLoad = performance.now() - t0;
-  // warm-up: the first run compiles GPU shaders / allocates buffers, so it should not land on a real photo
-  const t1 = performance.now();
-  await findPlate(new Float32Array(3 * P * P), new Float32Array(P * P).fill(1));
-  await countRolls(new Float32Array(3 * S * S));
-  const bench = (await countRolls(new Float32Array(3 * S * S))).ms;   // a warm run: lets the page reject a slow GPU
+  const tLoad = performance.now() - t0, t1 = performance.now();
+  let bench = 0;
+  if (backend === 'gpu') {                    // GPU only: the first run compiles shaders, and a timed run lets the page reject a slow GPU
+    await findPlate(new Float32Array(3 * P * P), new Float32Array(P * P).fill(1));
+    await countRolls(new Float32Array(3 * S * S));
+    bench = (await countRolls(new Float32Array(3 * S * S))).ms;
+  }
   return { backend, threads, gpuName: info ? (info.description || info.vendor || '') : '', benchMs: Math.round(bench),
            loadMs: Math.round(tLoad), warmMs: Math.round(performance.now() - t1), views: policy.views.length, plateViews: policy.plateViews };
 }
@@ -91,12 +96,23 @@ function rot90(src, C, n, k) {             // same as numpy.rot90(a, k, axes=(-2
   return out;
 }
 
+const looks = () => [].concat(meta.plate.refine || []).length;
+async function makeMany() {                   // one session that takes every zoomed look of a round in a single run
+  if (plateMany) { try { plateMany.release(); } catch (e) {} plateMany = null; }
+  if (looks()) plateMany = await make(models.pm, backend === 'gpu' ? 'webgpu' : 'wasm', looks());
+}
+async function findMany(rgb, valid) {         // K squares stacked: rgb (K,3,P,P), valid (K,1,P,P)
+  const K = looks(), t0 = performance.now();
+  const r = await plateMany.run({ rgb: new ort.Tensor('float32', rgb, [K, 3, P, P]), valid: new ort.Tensor('float32', valid, [K, 1, P, P]) });
+  return { circles: Array.from(r.circle.data), quality: Array.from(r.quality.data), ms: performance.now() - t0, backend };
+}
+
 async function useCpu() {                    // every bundle also runs on the CPU, so no restart is needed
   if (plate && backend === 'gpu') { try { plate.release(); counter.release(); } catch (e) {} }
-  plate = await make(models.pm, 'wasm', meta.plate.views.cpu);
-  counter = await make(models.cm, 'wasm', meta.counter.policies.cpu.views.length);
+  [plate, counter] = await Promise.all([make(models.pm, 'wasm', meta.plate.views.cpu), make(models.cm, 'wasm', meta.counter.policies.cpu.views.length)]);
   backend = 'cpu';
   policy = { plateViews: meta.plate.views.cpu, ...meta.counter.policies.cpu };
+  await makeMany();
 }
 const finite = a => { for (let i = 0; i < a.length; i++) if (!Number.isFinite(a[i])) return false; return true; };
 
@@ -171,6 +187,7 @@ async function countRolls(crop, real) {
 async function handle(d) {
   if (d.type === 'init') return init(d.forceCpu);
   if (d.type === 'find') return findPlate(d.rgb, d.valid, true);
+  if (d.type === 'findMany') return findMany(d.rgb, d.valid);
   return countRolls(d.crop, true);
 }
 if (!IN_WORKER) self.PizzaEngine = { handle };

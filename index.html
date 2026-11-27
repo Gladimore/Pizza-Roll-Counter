@@ -12,7 +12,6 @@ img { max-width: 100%; }
 [hidden] { display: none !important; }
 </style>
 <title>Pizza Roll Counter</title>
-<meta name="claude:viewport-fit-sides" content="cover">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;700&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@500&display=swap">
 <style>
@@ -119,7 +118,7 @@ dd { margin: 0; font-family: var(--f-mono); font-variant-numeric: tabular-nums; 
       </div>
       <button class="btn" id="refind" type="button" disabled>Find the plate again</button>
       <div class="status" id="status"><span class="pip"></span><span id="statusText">Loading the models…</span></div>
-      <p class="note">Shoot from straight above with the whole plate in frame. The model was trained on gray and dark-blue plates with up to 30 rolls.</p>
+      <p class="note">Shoot from straight above with the whole plate in frame. The models learned from real photos (up to 30 rolls) plus thousands of synthetic plates and tables.</p>
     </aside>
   </div>
 </div>
@@ -210,6 +209,18 @@ dd { margin: 0; font-family: var(--f-mono); font-variant-numeric: tabular-nums; 
     for (let y = oy; y < oy + h; y++) valid.fill(1, y * n + ox, y * n + ox + w);
     return { rgb: planar(gP, n), valid, sx: w / W, sy: h / H, ox, oy };
   }
+  function square(c, frac) {                             // zoomed view around a first ring: plate radius = frac * side
+    const n = meta.plate.size, side = c.r / frac, x0 = c.x - side / 2, y0 = c.y - side / 2, k = n / side;
+    gP.fillStyle = 'rgb(128,128,128)'; gP.fillRect(0, 0, n, n);
+    const sx = Math.max(0, x0), sy = Math.max(0, y0), ex = Math.min(W, x0 + side), ey = Math.min(H, y0 + side);
+    const valid = new Float32Array(n * n);
+    if (ex > sx && ey > sy) {
+      gP.drawImage(src, sx, sy, ex - sx, ey - sy, (sx - x0) * k, (sy - y0) * k, (ex - sx) * k, (ey - sy) * k);
+      const i0 = Math.max(0, Math.ceil((sx - x0) * k - 0.5)), i1 = Math.min(n, Math.ceil((ex - x0) * k - 0.5));
+      for (let y = Math.max(0, Math.ceil((sy - y0) * k - 0.5)); y < Math.min(n, Math.ceil((ey - y0) * k - 0.5)); y++) valid.fill(1, y * n + i0, y * n + i1);
+    }
+    return { rgb: planar(gP, n), valid, x0, y0, s: side / n };
+  }
   function crop() {                                      // square around the ring, plate radius = plate_frac * side
     const n = meta.counter.size, side = circle.r / meta.plate_frac;
     gS.fillStyle = 'rgb(128,128,128)'; gS.fillRect(0, 0, n, n);
@@ -250,13 +261,32 @@ dd { margin: 0; font-family: var(--f-mono); font-variant-numeric: tabular-nums; 
     setStatus('Finding the plate…', 'busy'); setBusy(true); warn = false;
     const t0 = performance.now();
     try {
+      const find = async L => {
+        try { return await call({ type: 'find', rgb: L.rgb.slice(), valid: L.valid.slice() }, []); }
+        catch (e) { await recover(e); return call({ type: 'find', rgb: L.rgb, valid: L.valid }, [L.rgb.buffer, L.valid.buffer]); }
+      };
       const L = letterbox();
-      let r;
-      try { r = await call({ type: 'find', rgb: L.rgb.slice(), valid: L.valid.slice() }, []); }
-      catch (e) { await recover(e); r = await call({ type: 'find', rgb: L.rgb, valid: L.valid }, [L.rgb.buffer, L.valid.buffer]); }
-      const [cx, cy, rr] = r.circle;
-      if (r.backend !== info.backend) { info.backend = r.backend; showEngine(); }
+      let r = await find(L);
+      let [cx, cy, rr] = r.circle;
       circle = { x: (cx - L.ox + 0.5) / L.sx - 0.5, y: (cy - L.oy + 0.5) / L.sy - 0.5, r: rr / ((L.sx + L.sy) / 2) };
+      const fr = [].concat(meta.plate.refine || []), good = q => q < 0.6 * meta.plate.qwarn;
+      if (fr.length && !good(r.quality)) {               // edge unclear: zoomed looks at several scales, all in one run per round
+        const n = meta.plate.size, nn = n * n;
+        let best = { c: circle, q: r.quality };
+        for (let round = 0; round < 3 && !good(best.q); round++) {
+          const from = best.c, Zs = [], rgb = new Float32Array(fr.length * 3 * nn), valid = new Float32Array(fr.length * nn);
+          fr.forEach((f, i) => { const Z = square(from, f); Zs.push(Z); rgb.set(Z.rgb, i * 3 * nn); valid.set(Z.valid, i * nn); });
+          const m = await call({ type: 'findMany', rgb, valid }, [rgb.buffer, valid.buffer]);
+          const before = best.q;
+          Zs.forEach((Z, i) => {
+            if (m.quality[i] < best.q) best = { q: m.quality[i], c: { x: Z.x0 + (m.circles[3 * i] + 0.5) * Z.s - 0.5,
+              y: Z.y0 + (m.circles[3 * i + 1] + 0.5) * Z.s - 0.5, r: m.circles[3 * i + 2] * Z.s } };
+          });
+          if (best.q >= before) break;                     // no better ring this round: stop
+        }
+        circle = best.c; r = { ...r, quality: best.q };
+      }
+      if (r.backend !== info.backend) { info.backend = r.backend; showEngine(); }
       tFind = performance.now() - t0;
       $('radius').value = (100 * circle.r / Math.min(W, H)).toFixed(1);
       $('ring').textContent = 'placed automatically';
