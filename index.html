@@ -99,7 +99,7 @@ dd { margin: 0; font-family: var(--f-mono); font-variant-numeric: tabular-nums; 
         <label for="radius">Ring size <input id="radius" type="range" min="5" max="100" step="0.5" value="42"></label>
         <label for="showDots"><input id="showDots" type="checkbox" checked> Show detected rolls</label>
       </div>
-      <p class="hint">The ring is placed on the plate's outer edge automatically. If it's off, drag it, or resize it with the slider or by scrolling over the photo.</p>
+      <p class="hint">The ring is placed on the plate's outer edge automatically. If it's off, drag it, or resize it with the slider or by scrolling over the photo. Each roll gets an outline and a number; dashed orange circles mark spots worth a second look. Tap a marker to remove it, or tap a roll without one to add it.</p>
     </section>
 
     <aside class="rail">
@@ -129,6 +129,7 @@ dd { margin: 0; font-family: var(--f-mono); font-variant-numeric: tabular-nums; 
   const cv = document.getElementById('view'), ctx = cv.getContext('2d');
   const $ = id => document.getElementById(id);
   let meta = null, src = null, W = 0, H = 0, circle = null, dots = [], ready = false;
+  let seg = null, unsure = [], edited = false;      // model's roll regions, spots to check, user taps
   let busy = false, pending = false, seq = 0, tFind = 0, warn = false;
   const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
 
@@ -179,16 +180,98 @@ dd { margin: 0; font-family: var(--f-mono); font-variant-numeric: tabular-nums; 
   function setCount(v) { $('count').textContent = v; $('badgeN').textContent = v; }
 
   // ---------------------------------------------------------------- drawing
+  const PAL = [[255, 99, 71], [65, 105, 225], [46, 204, 113], [255, 165, 0], [155, 89, 182], [0, 191, 255], [233, 30, 99],
+               [205, 220, 57], [255, 87, 34], [0, 150, 136], [121, 85, 72], [96, 125, 139]];
   function draw() {
     if (!src) return;
     const k = cv.width / W;
     ctx.drawImage(src, 0, 0, cv.width, cv.height);
     if ($('showDots').checked) {
-      ctx.fillStyle = css('--dot'); ctx.strokeStyle = '#fff'; ctx.lineWidth = 2;
-      for (const [x, y] of dots) { ctx.beginPath(); ctx.arc(x * k, y * k, 7, 0, 7); ctx.fill(); ctx.stroke(); }
+      if (seg && seg.paths) {                            // each roll's exact outline, in its marker's colour
+        ctx.save(); ctx.scale(k, k); ctx.lineJoin = ctx.lineCap = 'round';
+        const live = new Set(dots.map(d => d[2]));
+        for (const [q, p] of seg.paths) {
+          if (!live.has(q)) continue;                    // marker removed by the user: no outline
+          const c = PAL[q % PAL.length];
+          ctx.strokeStyle = 'rgba(0,0,0,0.55)'; ctx.lineWidth = 4.5 / k; ctx.stroke(p);
+          ctx.strokeStyle = `rgb(${c})`; ctx.lineWidth = 2.5 / k; ctx.stroke(p);
+        }
+        ctx.restore();
+      }
+      const R = Math.max(9, Math.min(16, (seg ? seg.L : 40) * k * 0.22));
+      ctx.font = `700 ${Math.round(R * 1.05)}px system-ui, sans-serif`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      dots.forEach(([x, y, id], i) => {                  // numbered marker, same colour as its outline
+        const c = PAL[(id >= 0 ? id : i) % PAL.length];
+        ctx.fillStyle = `rgb(${c})`; ctx.strokeStyle = '#fff'; ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.arc(x * k, y * k, R, 0, 7); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = '#fff'; ctx.fillText(String(i + 1), x * k, y * k + 0.5);
+      });
+      ctx.strokeStyle = '#ffb300'; ctx.lineWidth = 3; ctx.setLineDash([6, 4]);
+      for (const [x, y, r] of unsure) { ctx.beginPath(); ctx.arc(x * k, y * k, r * k, 0, 7); ctx.stroke(); }
+      ctx.setLineDash([]);
     }
     ctx.strokeStyle = css('--ring'); ctx.lineWidth = 3; ctx.setLineDash([10, 6]);
     ctx.beginPath(); ctx.arc(circle.x * k, circle.y * k, circle.r * k, 0, 7); ctx.stroke(); ctx.setLineDash([]);
+  }
+
+  // Roll outlines + "check this" spots, from the worker's full-resolution roll regions (one per counted roll).
+  function analyse(r, c, side) {
+    seg = null; unsure = [];
+    const x0 = c.x - side / 2, y0 = c.y - side / 2;
+    let L = Math.sqrt(0.0755) * c.r;                     // typical roll size in photo px
+    if (r.labels) {
+      const n = r.size, lab = r.labels, kk = side / n;
+      let area = 0; for (let i = 0; i < lab.length; i++) if (lab[i] !== -1) area++;
+      if (r.dots.length) L = Math.min(2.5 * L, Math.max(0.5 * L, Math.sqrt(area / r.dots.length) * kk));
+      // marching squares per region: exact pixel boundary, as vector segments in photo coordinates
+      const paths = new Map();
+      const P = (q) => { let p = paths.get(q); if (!p) { p = new Path2D(); paths.set(q, p); } return p; };
+      const at = (i, j) => (i < 0 || j < 0 || i >= n || j >= n) ? -1 : lab[i * n + j];
+      const X = j => x0 + (j + 0.5) * kk, Y = i => y0 + (i + 0.5) * kk;
+      for (let i = -1; i < n; i++) for (let j = -1; j < n; j++) {
+        const a = at(i, j), b = at(i, j + 1), cc = at(i + 1, j + 1), d = at(i + 1, j);
+        for (const q of new Set([a, b, cc, d])) {
+          if (q < 0) continue;
+          const m = (a === q ? 8 : 0) | (b === q ? 4 : 0) | (cc === q ? 2 : 0) | (d === q ? 1 : 0);
+          if (m === 0 || m === 15) continue;
+          const T = [X(j + 0.5), Y(i)], R = [X(j + 1), Y(i + 0.5)], Bm = [X(j + 0.5), Y(i + 1)], Lf = [X(j), Y(i + 0.5)];
+          const segs = { 1: [Lf, Bm], 2: [Bm, R], 3: [Lf, R], 4: [T, R], 5: [Lf, T, Bm, R], 6: [T, Bm], 7: [Lf, T], 8: [Lf, T],
+                         9: [T, Bm], 10: [T, R, Lf, Bm], 11: [T, R], 12: [Lf, R], 13: [Bm, R], 14: [Lf, Bm] }[m];
+          const p = P(q);
+          for (let s2 = 0; s2 < segs.length; s2 += 2) { p.moveTo(segs[s2][0], segs[s2][1]); p.lineTo(segs[s2 + 1][0], segs[s2 + 1][1]); }
+        }
+      }
+      if (r.rects) {                                       // the counter's own rectangle per roll replaces the pixel outline
+        paths.clear();
+        const kc = side / meta.counter.size;
+        r.rects.forEach(([dx, dy, lo, sh, th], q) => {
+          const [px, py] = r.dots[q], cx = x0 + px * kc + dx * c.r, cy = y0 + py * kc + dy * c.r;
+          const ux = Math.cos(th) * lo * c.r / 2, uy = Math.sin(th) * lo * c.r / 2, vx = -Math.sin(th) * sh * c.r / 2, vy = Math.cos(th) * sh * c.r / 2;
+          const p = new Path2D(), R = 0.12 * sh * c.r;      // slightly rounded corners, like a real roll
+          const pts = [[cx - ux - vx, cy - uy - vy], [cx + ux - vx, cy + uy - vy], [cx + ux + vx, cy + uy + vy], [cx - ux + vx, cy - uy + vy]];
+          for (let e = 0; e < 4; e++) {
+            const A = pts[e], Bq = pts[(e + 1) % 4];
+            if (e === 0) { const m = [(pts[3][0] + A[0]) / 2, (pts[3][1] + A[1]) / 2]; p.moveTo(m[0], m[1]); }
+            p.arcTo(A[0], A[1], (A[0] + Bq[0]) / 2, (A[1] + Bq[1]) / 2, R);
+          }
+          p.closePath(); paths.set(q, p);
+        });
+      }
+      seg = { paths, L };
+      const seen = new Uint8Array(n * n);                // large roll area no counted roll explains -> check
+      for (let s0 = 0; s0 < n * n; s0++) {
+        if (lab[s0] !== -2 || seen[s0]) continue;
+        const st = [s0]; seen[s0] = 1; let ar = 0, sy = 0, sx = 0;
+        while (st.length) { const p = st.pop(), i = (p / n) | 0, j = p - i * n; ar++; sy += i; sx += j;
+          for (const o of [p - 1, p + 1, p - n, p + n]) if (o >= 0 && o < n * n && Math.abs((o % n) - j) <= 1 && !seen[o] && lab[o] === -2) { seen[o] = 1; st.push(o); } }
+        if (ar * kk * kk > 0.35 * L * L) unsure.push([x0 + (sx / ar + 0.5) * kk, y0 + (sy / ar + 0.5) * kk, 0.6 * L]);
+      }
+    } else seg = { paths: null, L };
+    const k = side / meta.counter.size;
+    r.dots.forEach(([x, y], q) => {                      // weak peak, or two peaks on what may be one roll
+      const close = r.dots.some(([ox, oy], o) => o !== q && Math.hypot(ox - x, oy - y) * k < 0.45 * L);
+      if (r.peaks && (r.peaks[q] < r.thr + 0.1 || close)) unsure.push([dots[q][0], dots[q][1], 0.5 * L]);
+    });
   }
   let frame = 0;
   const redraw = () => { if (!frame) frame = requestAnimationFrame(() => { frame = 0; draw(); }); };
@@ -245,11 +328,13 @@ dd { margin: 0; font-family: var(--f-mono); font-variant-numeric: tabular-nums; 
       catch (e) { await recover(e); r = await call({ type: 'count', crop: x }, [x.buffer]); }
       if (my === seq && c.x === circle.x && c.y === circle.y && c.r === circle.r) {
         const k = side / meta.counter.size;
-        dots = r.dots.map(([x, y]) => [c.x - side / 2 + x * k, c.y - side / 2 + y * k]);
+        dots = r.dots.map(([x, y], i) => [c.x - side / 2 + x * k, c.y - side / 2 + y * k, i]);   // [x, y, region id]
+        edited = false; analyse(r, c, side);
         setCount(r.count);
         if (r.backend !== info.backend) { info.backend = r.backend; info.threads = info.threads || 1; showEngine(); }
         $('ms').textContent = (tFind ? Math.round(tFind) + ' + ' : '') + Math.round(performance.now() - t0) + ' ms';
-        if (!warn) setStatus('Ready', 'ready');
+        if (!warn) setStatus(unsure.length ? `Check ${unsure.length} marked spot${unsure.length > 1 ? 's' : ''} · tap the photo to add or remove a roll`
+                                          : 'Ready · tap the photo to add or remove a roll', unsure.length ? 'warn' : 'ready');
       }
     } catch (e) { setStatus('Counting failed: ' + e.message, 'err'); setCount('!'); }
     busy = false; setBusy(false); redraw();
@@ -329,14 +414,35 @@ dd { margin: 0; font-family: var(--f-mono); font-variant-numeric: tabular-nums; 
   $('snap').addEventListener('change', onFile);
   $('showDots').addEventListener('change', redraw);
   $('refind').addEventListener('click', autoRing);
-  $('radius').addEventListener('input', e => { if (!src) return; circle.r = e.target.value / 100 * Math.min(W, H); moved(); dots = []; redraw(); });
+  $('radius').addEventListener('input', e => { if (!src) return; circle.r = e.target.value / 100 * Math.min(W, H); moved(); dots = []; seg = null; unsure = []; redraw(); });
   $('radius').addEventListener('change', count);
 
   let drag = null;                                       // drag to move, wheel to resize
   const toImg = ev => { const b = cv.getBoundingClientRect(); return [(ev.clientX - b.left) / b.width * W, (ev.clientY - b.top) / b.height * H]; };
-  cv.addEventListener('pointerdown', ev => { if (!src) return; const [x, y] = toImg(ev); drag = { x, y, cx: circle.x, cy: circle.y }; cv.setPointerCapture(ev.pointerId); cv.classList.add('dragging'); });
-  cv.addEventListener('pointermove', ev => { if (!drag) return; const [x, y] = toImg(ev); circle.x = drag.cx + x - drag.x; circle.y = drag.cy + y - drag.y; moved(); dots = []; redraw(); });
-  const end = () => { if (drag) { drag = null; cv.classList.remove('dragging'); count(); } };
+  cv.addEventListener('pointerdown', ev => { if (!src) return; const [x, y] = toImg(ev); drag = { x, y, cx: circle.x, cy: circle.y, sx: ev.clientX, sy: ev.clientY, t: performance.now(), moving: false }; cv.setPointerCapture(ev.pointerId); });
+  cv.addEventListener('pointermove', ev => {
+    if (!drag) return;
+    if (!drag.moving && Math.hypot(ev.clientX - drag.sx, ev.clientY - drag.sy) < 8) return;   // still a tap
+    if (!drag.moving) { drag.moving = true; cv.classList.add('dragging'); }
+    const [x, y] = toImg(ev); circle.x = drag.cx + x - drag.x; circle.y = drag.cy + y - drag.y; moved(); dots = []; seg = null; unsure = []; redraw();
+  });
+  function tap(x, y) {                                   // tap a marker to remove it, tap a roll without one to add it
+    if (!ready || busy) return;
+    const L = seg ? seg.L : Math.sqrt(0.0755) * circle.r;
+    let best = -1, bd = 0.45 * L;
+    dots.forEach(([dx, dy], i) => { const d = Math.hypot(dx - x, dy - y); if (d < bd) { bd = d; best = i; } });
+    if (best >= 0) dots.splice(best, 1); else dots.push([x, y, -1]);
+    unsure = unsure.filter(([ux, uy, ur]) => Math.hypot(ux - x, uy - y) > ur);
+    edited = true; setCount(dots.length);
+    setStatus(`Edited by you: ${dots.length} rolls · tap a marker to remove it, tap a roll to add one`, 'ready');
+    redraw();
+  }
+  const end = ev => {
+    if (!drag) return;
+    const d = drag; drag = null; cv.classList.remove('dragging');
+    if (d.moving) { count(); return; }
+    if (ev && ev.type === 'pointerup' && performance.now() - d.t < 600) tap(d.x, d.y);
+  };
   cv.addEventListener('pointerup', end); cv.addEventListener('pointercancel', end);
   let wheelT = 0;
   cv.addEventListener('wheel', ev => {
@@ -344,7 +450,7 @@ dd { margin: 0; font-family: var(--f-mono); font-variant-numeric: tabular-nums; 
     const m = Math.min(W, H);
     circle.r = Math.max(0.05 * m, Math.min(m, circle.r * Math.exp(-ev.deltaY * 0.001)));
     $('radius').value = (100 * circle.r / m).toFixed(1); moved();
-    dots = []; redraw(); clearTimeout(wheelT); wheelT = setTimeout(count, 200);
+    dots = []; seg = null; unsure = []; redraw(); clearTimeout(wheelT); wheelT = setTimeout(count, 200);
   }, { passive: false });
   window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', redraw);
 
