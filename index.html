@@ -98,8 +98,9 @@ dd { margin: 0; font-family: var(--f-mono); font-variant-numeric: tabular-nums; 
       <div class="controls">
         <label for="radius">Ring size <input id="radius" type="range" min="5" max="100" step="0.5" value="42"></label>
         <label for="showDots"><input id="showDots" type="checkbox" checked> Show detected rolls</label>
+        <label for="showStain"><input id="showStain" type="checkbox" checked> Stain rolls</label>
       </div>
-      <p class="hint">The ring is placed on the plate's outer edge automatically. If it's off, drag it, or resize it with the slider or by scrolling over the photo. Each roll gets an outline and a number; dashed orange circles mark spots worth a second look. Tap a marker to remove it, or tap a roll without one to add it.</p>
+      <p class="hint">The ring is placed on the plate's outer edge automatically. If it's off, drag it, or resize it with the slider or by scrolling over the photo. Each roll is stained in its own colour and numbered (untick Stain rolls to keep only the numbered marks); dashed orange circles mark spots worth a second look. Tap a marker to remove it, or tap a roll without one to add it.</p>
     </section>
 
     <aside class="rail">
@@ -187,12 +188,13 @@ dd { margin: 0; font-family: var(--f-mono); font-variant-numeric: tabular-nums; 
     const k = cv.width / W;
     ctx.drawImage(src, 0, 0, cv.width, cv.height);
     if ($('showDots').checked) {
-      if (seg && seg.paths) {                            // each roll's exact outline, in its marker's colour
+      if (seg && seg.paths && $('showStain').checked) {  // each roll tinted and outlined in its marker's colour
         ctx.save(); ctx.scale(k, k); ctx.lineJoin = ctx.lineCap = 'round';
         const live = new Set(dots.map(d => d[2]));
         for (const [q, p] of seg.paths) {
           if (!live.has(q)) continue;                    // marker removed by the user: no outline
           const c = PAL[q % PAL.length];
+          ctx.fillStyle = `rgba(${c},0.38)`; ctx.fill(p);
           ctx.strokeStyle = 'rgba(0,0,0,0.55)'; ctx.lineWidth = 4.5 / k; ctx.stroke(p);
           ctx.strokeStyle = `rgb(${c})`; ctx.lineWidth = 2.5 / k; ctx.stroke(p);
         }
@@ -412,7 +414,8 @@ dd { margin: 0; font-family: var(--f-mono); font-variant-numeric: tabular-nums; 
   const onFile = e => { const f = e.target.files[0]; if (f) setPhoto(f, f.name || 'Your photo'); e.target.value = ''; };
   $('pick').addEventListener('change', onFile);
   $('snap').addEventListener('change', onFile);
-  $('showDots').addEventListener('change', redraw);
+  $('showDots').addEventListener('change', () => { $('showStain').disabled = !$('showDots').checked; redraw(); });
+  $('showStain').addEventListener('change', redraw);
   $('refind').addEventListener('click', autoRing);
   $('radius').addEventListener('input', e => { if (!src) return; circle.r = e.target.value / 100 * Math.min(W, H); moved(); dots = []; seg = null; unsure = []; redraw(); });
   $('radius').addEventListener('change', count);
